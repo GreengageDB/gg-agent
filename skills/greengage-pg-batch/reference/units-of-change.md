@@ -1,4 +1,4 @@
-# Units of change: topics.json and the b1 result
+# Units of change: topics.json, and what b1 and b3 taught about the split
 
 Lookup material for [greengage-pg-batch](../SKILL.md), steps 5 and 6.
 
@@ -63,8 +63,41 @@ First match wins:
   unrelated changes in one sitting.
 - Upstream-only areas (regex, ECPG, contrib, docs, encoding tables) stay topics so their commits
   have a home; they have no Greengage operation and get no branch.
-- Answer files: the operations a `testL` cause ties to an upstream test go with that test's
-  unit; Greengage regenerations stay in one tests unit (b1: `regress-tests`).
+- Answer files: an answer-file hunk belongs to the unit that changed the test input producing it
+  (`testL`, and `check deps` reports the pairing the other way round). A hunk no unit's `.sql`
+  change explains is a regeneration and goes to the batch tests unit, never to a feature unit —
+  the correction the team made by hand in b1 (#653 "moved test file changes here, they were
+  unrelated to UoC 32"; #684 "raw `.out` adjustments belong in UoC 22, not here") and again in b3.
+  An `_optimizer.out` hunk follows its `.out` twin (`mirror`). Set the tests unit as
+  `audit.tests_unit` in split.json, or `check deps` reports it as a unit with no code of its own.
+- A unit made only of answer-file hunks is not a unit: fold it into the tests unit, or into the
+  code unit whose fix makes the output correct. b3 closed two of its three `Kind: answer-files`
+  units; #777 (`index-only-scans`, all of `gist.out` and `gist_optimizer.out`) went to #751 and
+  #781. `check deps` flags this as `TESTS`.
+
+## Two shapes that cost a re-split in b3
+
+- **A unit that owns no file outright is a fragment of another unit.** Neither it nor the unit
+  holding the rest of the file can be reviewed alone — b3 #783 states it: "changes were mixed
+  between units, and each unit didn't make sense on its own". `check fragments` computes each
+  unit's share of every file's changed lines and fails when no file reaches 60 %. On b3's split
+  the measure names six units, five of which claim no upstream commit at all — an independent
+  Greengage fix is *expected* to be one hunk in someone else's file, so those are exempt and one
+  real finding is left (`logical-replication`, 8 % of `subscription.out`). The fix is to fold the
+  unit into the one that owns the rest, or to give it the whole of one file.
+- **Twenty files is where review breaks down.** b3's median unit was 6 files and its p90 was 22;
+  the ten units at 20 files or more drew 13 of the 18 "this belongs to another unit" comments and
+  8.8 review comments each, against 2.8 for the rest. Above that size, name the single cause in
+  one sentence — if the sentence needs an "and", split before opening the PR.
+
+## Folding a unit into another
+
+The opposite of splitting, and b3 needed it four times (#777 → #751 and #781, #763 → #741,
+#746 → #765, #786). Move the operations with `overrides` (or `owners` for a whole file), re-run
+`assign` and `check`, rebuild only the receiving units (`branches --only`), and leave the folded
+unit's number dead in `numbers.json` — numbers are never reused. Close its PR with one comment
+naming where each part went. Do this **before** the test branch has merged the unit: afterwards
+its commits are already in the test branch and the fold needs a hand merge there too.
 
 ## Splitting a unit whose PR is already open
 
@@ -125,3 +158,19 @@ independent fixes.
 | 40 | `numeric-hex` | numeric_power fixes, hex code back from src/common | split from `sql-functions-types` |
 | 41 | `matview-refresh` | REFRESH MATERIALIZED VIEW CONCURRENTLY alias ambiguity | split from `commands-parser` |
 | 42 | `extension-rewriter` | Extension membership checks and rewriter fixes | split from `commands-parser` |
+
+## b3: what review changed, and what `check` now catches first
+
+`sync-15x-b3` opened 47 units and merged 55: review split eight further and folded four back.
+Eighteen comments said a hunk belonged to another unit; thirteen of those were on the ten units
+of 20 files or more, and one unit (UoC 48, #742) existed only to hold UoC 2's carry-overs. Run
+against that same split, the gate sections report:
+
+| Section | On b3's 47-unit split | What review had said |
+|---|---|---|
+| `cohesion` | 27 CARRY groups, 441 operations | #736 "Uoc 3: sql/test_setup.sql" is one of them, verbatim; #735's four files out of UoC 1 are the 300-operation `rowsecurity.out` group |
+| `fragments` | 1 FRAGMENT, 7 MIXED files, 38 minority contributions | #783's `010_pg_basebackup.pl` at 18 % against `tap-modules` is a SHARE row |
+| `deps` | 5 TESTS units, 13 INPUT edges | `index-only-scans` (#777) is TESTS; its dependency on UoC 43 lived only in the PR body |
+
+Twenty-seven acknowledgements or overrides for 47 units is the price; the comparison is eighteen
+"belongs elsewhere" comments, four closed PRs and three rounds of stale review threads on #736.

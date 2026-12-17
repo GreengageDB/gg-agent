@@ -227,7 +227,17 @@ python3 $S --dir $B check       # exit 1 on a conflict, a RAW mismatch or a comp
 | `complete` | In each unit's own tree, an identifier its own commits removed from the code base (and RAW no longer has) occurs only inside unresolved markers. b1: 0 |
 | `removed` | Operations dropping a use of a removed identifier outside that identifier's unit — override candidates |
 | `crossdeps` | One new identifier introduced by several units of a file — a use may land without its definition (b1: `live` in `tablecmds.c`) |
+| `cohesion` | **Fails.** Per unit: where its operations came from, and CARRY — a group whose bring-up `Upstream:` trailer or cause names a commit the unit does not claim and exactly one other live unit does. That is the hunk a reviewer would hand back. Also CAND (several such units) and STAY (cause claimed by this unit and others), advisory. b3: 27 CARRY groups, among them `sql/test_setup.sql` → `regress-harness`, which review found by eye |
+| `fragments` | **Fails.** Each unit's share of every file's changed lines; FRAGMENT — no file reaches `audit.majority` (0.60), so neither this unit nor the one holding the rest reviews alone. A unit claiming no upstream commit is an independent fix and is exempt. Also SHARE and MIXED rows, advisory |
+| `deps` | **Fails** once descriptions exist. A dependency `indep` cannot see: TESTS (a unit with no code operation at all), INPUT (an answer-file hunk whose test input another unit changes). Needs `Depends-on:` in `msg/<slug>.txt`. b3: `index-only-scans` was TESTS and review closed it |
 | `audit` | NONE (no cause), MULTI (cause claimed by several units), RAWX (bring-up commit whose `Upstream:` names none of the unit's commits), OVR — the per-unit re-check list |
+
+`cohesion`, `fragments` and `deps` run **before** `branches`: resolving a finding now costs a
+split.json edit, the same re-split after the PRs are open costs a closed PR and review threads
+pointing at hunks the branch no longer has (b3 #736 three times, #777, #763, #746). Resolve each
+finding with `overrides`, by listing the cause commit in the owning topic, or by folding the unit —
+or accept it in `audit.accept` with the reason, which `check` prints next to it. An `accept` key
+that matches nothing exits 1, like a stale `overrides`.
 
 Then read by eye: every region move (one example per file and direction), every `raw`, every
 `tokens2`, a sample of `testL`. The unit trees do not build alone (DIRTY has markers); do not try.
@@ -235,9 +245,10 @@ If an edit changed RAW beyond comments, build and test the final tree.
 
 ## 9. Describe each unit
 
-`bundle` writes `$B/units/NN-slug/`: `diff.patch`, `ops.txt`, `upstream.txt` (causes with
-counts), `raw.txt` (the bring-up commit messages, the best answer to "why"). Write
-`$B/msg/<slug>.txt` from them:
+`bundle` writes `$B/units/NN-slug/`: `diff.patch`, `ops.txt`, `upstream.txt` (the commits that
+caused operations here, then those the unit claims that caused none, then those whose operations
+went elsewhere, then a paste-ready `Upstream:` line), `raw.txt` (the bring-up commit messages, the
+best answer to "why"). Write `$B/msg/<slug>.txt` from them:
 
 1. Title line, without `UoC N:` (`branches` adds it).
 2. What upstream changed, in 1–3 sentences with hashes.
@@ -245,8 +256,16 @@ counts), `raw.txt` (the bring-up commit messages, the best answer to "why"). Wri
    taken, decisions upstream does not have and why they are safe.
 4. `Review focus:` — where a reviewer must look (b1 Memoize: without `T_Memoize` in
    `outfast.c`/`readfast.c` a plan with Memoize cannot be dispatched).
-5. `Upstream:` — only the commits that actually caused work in the unit.
-6. Trailers `UoC: <slug>`, `Batch: upstream <mbase>..<cut>`, one `Raw-commit:` per bring-up commit.
+5. `Upstream:` — the first block of `upstream.txt` and nothing else. A unit may claim twenty
+   commits and owe its diff to one (b3 `logical-replication`: 24 claimed, 1 caused an operation);
+   listing the rest is the complaint review raised twice (#756, #779).
+6. `Depends-on: <slug>` when the unit's hunks are only *correct* with another unit in the tree —
+   an answer file whose test input that unit changes, or a unit with no code of its own. `check
+   deps` names each one; without the trailer it only ever lives in prose (b3 #777).
+7. Trailers `UoC: <slug>`, `Batch: upstream <mbase>..<cut>`, one `Raw-commit:` per bring-up commit.
+
+Say what was done and why; do not retell the diff (#736), and keep the length proportional to the
+unit — a four-hunk unit does not need six paragraphs (#777).
 
 ## 10. Branches, unit PRs, the test branch
 
@@ -292,6 +311,10 @@ fill `{Un}` with `uoc_split.py links`, and keep its unit table current with
 | `assign` exits 1: overrides match no operation | DIRTY changed, or the key is not the operation's first DIRTY line | `review --all --path <file>` shows the keys |
 | `check`: `conflict in <file> merging <unit>` | Two units' operations touch adjacent lines | Override one of them into the other unit |
 | `check complete` lists a use | The fix of a removed identifier sits in another unit | Override that operation, or pin the commit with `primary` |
+| `check cohesion`: `CARRY <file> → <unit>` | The hunks came in with a bring-up commit whose `Upstream:` belongs to that unit | `overrides` them into it; or list the cause in this topic's `commits` if the unit really owns it; or accept with the reason |
+| `check fragments`: `FRAGMENT` | The unit is the tail of a file another unit rewrote | Fold it into that unit ([units-of-change](reference/units-of-change.md)), take the whole of one file, or accept it |
+| `check deps`: `TESTS`/`INPUT` | A unit's expectations depend on another unit's code | `Depends-on:` in both descriptions' direction of reading, give the answer file one owner, or accept |
+| `check accept`: entries match no finding | The finding was resolved, or a unit or path was renamed | Delete the entry, or re-key it |
 | A unit PR shows changes it should not | The branch was rebuilt after review started | Never rebuild an open unit; fix on its branch |
 | A unit PR gets "Could not merge `<prefix>-uocN` into `<prefix>-test`" | A review fix touches lines the test branch already changed differently (another unit, or a fix merged by hand) | Merge the unit branch into the test branch by hand and push; the next run picks the rest up |
 
@@ -302,6 +325,10 @@ fill `{Un}` with `uoc_split.py links`, and keep its unit table current with
 - Do not judge minimality against the merge commit with markers.
 - Do not hand-edit unit branches before review starts; change split.json and rebuild instead.
 - Do not force-push a unit branch, or rebuild one whose PR is open.
+- Do not open a unit that owns no file outright, and do not leave an answer-file hunk in a feature
+  unit when no unit changed the test input behind it.
+- Do not accept a `cohesion`/`fragments`/`deps` finding to get past the gate: the reason is printed
+  with the finding and is read in review.
 - Do not regenerate answer files from JIT runs or from a run with a crashed segment.
 
 See also: [greengage-pg-merge](../greengage-pg-merge/SKILL.md) ·

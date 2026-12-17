@@ -25,7 +25,7 @@ Usage:
     uoc_split.py [-C REPO] --dir DIR causes
     uoc_split.py [-C REPO] --dir DIR assign
     uoc_split.py [-C REPO] --dir DIR review [--how region,raw,...] [--path SUBSTR] [--unit SLUG] [--all]
-    uoc_split.py [-C REPO] --dir DIR check [--only indep,complete,removed,crossdeps,audit]
+    uoc_split.py [-C REPO] --dir DIR check [--only indep,complete,cohesion,fragments,deps,...]
     uoc_split.py [-C REPO] --dir DIR bundle
     uoc_split.py [-C REPO] --dir DIR branches PREFIX [--create] [--force] [--base] [--only N,...]
     uoc_split.py [-C REPO] --dir DIR links PREFIX TEMPLATE [--repo OWNER/REPO]
@@ -34,13 +34,16 @@ DIR is the batch directory. Inputs:
     facts.json    pg_batch.py facts: BASE, CUT, DIRTY, RAW and the merge base
     topics.json   the units; their order is the unit order (pg_batch.py assign input)
     uocs.json     pg_batch.py assign: the per-file owner, an operation's fallback unit
-    split.json    manual decisions, optional (redirect, primary, overrides, edits, ...)
-    msg/<slug>.txt  unit descriptions, needed by branches --create
+    split.json    manual decisions, optional (redirect, primary, overrides, edits,
+                  audit.accept: a reason per accepted cohesion/fragments/deps finding)
+    msg/<slug>.txt  unit descriptions, needed by branches --create; a "Depends-on: <slug>"
+                  trailer there declares a dependency that `check deps` would otherwise report
 Outputs: ops.json (causes), assignment.json (assign), numbers.json (branches), units/
 (bundle), tokens.json and gone.json (caches).
 
-Exit status: 0 clean; 1 findings (check: units conflict, do not reproduce RAW, or leave a
-removed identifier behind); 2 usage or environment error.
+Exit status: 0 clean; 1 findings (check: units conflict, do not reproduce RAW, leave a
+removed identifier behind, carry another unit's hunks, own no file of their own, or depend
+on another unit without saying so); 2 usage or environment error.
 """
 import argparse
 import difflib
@@ -60,7 +63,12 @@ STOP = set('''NULL true false void static const char bool return else break case
 List text from select where SELECT FROM WHERE rows QUERY PLAN Output Filter Index Scan
 create table insert into values explain costs'''.split())
 SRC = ['--', '*.c', '*.h', '*.y', '*.l', '*.pl', '*.pm', '*.py', '*.cpp']
-CHECKS = ('indep', 'complete', 'removed', 'crossdeps', 'audit')
+CHECKS = ('indep', 'complete', 'removed', 'crossdeps', 'cohesion', 'fragments', 'deps', 'audit')
+ACKED = ('cohesion', 'fragments', 'deps')      # sections a split.json audit.accept entry can answer
+HOWS = ('region', 'raw', 'tokens2', 'testL', 'group', 'mirror', 'override', 'none')
+MAJORITY = 0.60      # a unit owns a file at this share of the file's changed lines
+MINORITY = 0.25      # below this share a unit's contribution to a file is printed
+MINLINES = 4         # ... unless it is smaller than this many changed lines
 
 
 class Refuse(Exception):
@@ -167,6 +175,14 @@ def config():
                         'author_from', 'audit', 'comment'}
     if unknown:
         raise Refuse('split.json: unknown keys %s' % ', '.join(sorted(unknown)))
+    aud = c.get('audit', {})
+    unknown = set(aud) - {'tests_unit', 'regen_commits', 'accept', 'majority'}
+    if unknown:
+        raise Refuse('split.json audit: unknown keys %s' % ', '.join(sorted(unknown)))
+    for k, v in aud.get('accept', {}).items():
+        if k.split(':', 1)[0] not in ACKED or not isinstance(v, str) or not v.strip():
+            raise Refuse('split.json audit.accept["%s"]: the key must start with %s and the value must be '
+                         'the reason the finding is right' % (k, '|'.join(ACKED)))
     return dict(
         redirect={full(k): v for k, v in c.get('redirect', {}).items()},
         redirect_by_file=[(full(r), p, s) for r, p, s in c.get('redirect_by_file', [])],
@@ -175,8 +191,10 @@ def config():
         owners=dict(c.get('owners', {})),
         edits=c.get('edits', []),
         author_from={k: full(v) for k, v in c.get('author_from', {}).items()},
-        tests_unit=c.get('audit', {}).get('tests_unit'),
-        regen_commits={full(x) for x in c.get('audit', {}).get('regen_commits', [])})
+        tests_unit=aud.get('tests_unit'),
+        regen_commits={full(x) for x in aud.get('regen_commits', [])},
+        accept=dict(aud.get('accept', {})),
+        majority=float(aud.get('majority', MAJORITY)))
 
 
 def units(F, cfg):
@@ -212,6 +230,7 @@ def units(F, cfg):
     for c, ss in listed.items():
         for s in ss:
             claim[s].add(c)
+    own = {s: set(cs) for s, cs in claim.items()}   # listed by the topic, before the per-file ones
     for u in U['uocs']:
         for c in u['commits']:
             if c not in listed:
@@ -220,7 +239,19 @@ def units(F, cfg):
     for s, cs in claim.items():
         for c in cs:
             claimers[c].add(s)
-    return dict(order=order, titles=titles, owner=owner, claim=claim, claimers=claimers)
+    return dict(order=order, titles=titles, owner=owner, claim=claim, claimers=claimers, own=own)
+
+
+def bringup_upstream(F):
+    """bring-up commit -> the upstream commits its "Upstream:" trailer names.
+
+    The one piece of hand-written evidence about an operation whose text gives no cause:
+    the resolver wrote down which upstream commit the bring-up commit was for."""
+    out = {}
+    for b in F['bringup']:
+        hs = re.findall(r'\b[0-9a-f]{7,40}\b', b['trailers'].get('upstream', ''))
+        out[b['commit']] = {h if len(h) == 11 else full(h) for h in hs}
+    return out
 
 
 # ------------------------------------------------------------------ operations
@@ -347,6 +378,30 @@ def is_answer(f):
 
 def upstream_answer(f):
     return re.sub(r'_optimizer(\.out)$', r'\1', f)
+
+
+def is_test_file(f):
+    return is_answer(f) or f.endswith('.out') or '/sql/' in f or '/input/' in f or (f.endswith('.pl') and '/t/' in f)
+
+
+def test_inputs(f):
+    """the test input files whose result an answer file records"""
+    b = upstream_answer(f)
+    if '/expected/' not in b:
+        return []
+    return [re.sub(r'\.out$', '.sql', b.replace('/expected/', '/sql/')),
+            re.sub(r'\.out$', '.source', b.replace('/expected/', '/input/'))]
+
+
+def declared(slug):
+    """the "Depends-on:" slugs of a unit's description, None if it has no description yet"""
+    p = bpath(os.path.join('msg', slug + '.txt'))
+    if not os.path.exists(p):
+        return None
+    with open(p) as fh:
+        body = fh.read()
+    return {x for ln in re.findall(r'^Depends-on:.*$', body, re.M)
+            for x in re.split(r'[,\s]+', ln.split(':', 1)[1]) if x}
 
 
 def blame(path, mbase, cut):
@@ -818,6 +873,216 @@ def check_crossdeps(A):
     print('crossdeps: %d identifiers introduced by several units of one file' % n)
 
 
+def ack(cfg, used, key):
+    """the reason split.json accepts this finding, None if it does not"""
+    if key in cfg['accept']:
+        used.add(key)
+        return cfg['accept'][key]
+    return None
+
+
+def check_cohesion(A, X, cfg, F, used):
+    """per unit: where its operations came from, and the hunks that belong to another unit.
+
+    CARRY: the operation's bring-up commit says "Upstream: <c>" (or its cause is <c>), the
+    unit claims none of those commits, and exactly one other unit with operations claims one
+    -- the unit is carrying that unit's hunk, which is what reviewers find by hand. CAND:
+    several such units, pick one. STAY: the cause is claimed by this unit and by others, and
+    the operation stayed with the per-file owner."""
+    pos = {s: i for i, s in enumerate(A['order'])}
+    up = bringup_upstream(F)
+    live = set(ordered_units(A))
+    byu = defaultdict(list)
+    for r in A['ops']:
+        byu[r['new']].append(r)
+    bad, groups, noclaim = 0, {}, Counter()
+    for s in ordered_units(A):
+        mine, carry, cand, stay = X['claim'][s], defaultdict(list), defaultdict(list), defaultdict(list)
+        for r in byu[s]:
+            if r['how'] in ('raw', 'override'):        # a decision already written in split.json
+                continue
+            tr = set()
+            for rw in r['raws']:
+                if rw in up and rw not in cfg['regen_commits'] and not rw.startswith('<'):
+                    tr |= up[rw]
+            ev = tr | set(r['causes'])
+            if ev & mine:
+                others = [u for u in r['cand'] if u != s and u in live]
+                if r['new'] == r['old'] and others and s in r['cand']:
+                    stay[(r['f'], ','.join(others))].append(r)
+                continue
+            if not ev:
+                continue
+            tgt = sorted({u for c in ev for u in X['claimers'].get(c, ())} & live - {s}, key=pos.get)
+            if len(tgt) == 1:
+                carry[(r['f'], tgt[0])].append(r)
+            elif tgt:
+                cand[(r['f'], ','.join(tgt))].append(r)
+            else:
+                noclaim[s] += 1                        # a cause no unit of this batch claims
+        groups[s] = (carry, cand, stay)
+    nc, ncand, nstay, nops, nacc, nmsg = 0, 0, 0, 0, 0, 0
+    for s in ordered_units(A):
+        carry, cand, stay = groups[s]
+        ops = byu[s]
+        hows = Counter(r['how'] for r in ops)
+        cause = Counter(c for r in ops for c in set(r['causes']))
+        print('cohesion: ===== %s  ops %d  %s' % (s, len(ops), ' '.join(
+            '%s %d' % (h, hows[h]) for h in HOWS if hows[h])))
+        if cause:
+            top, n = cause.most_common(1)[0]
+            print('cohesion:   causes %d commits, top %s %d%% %s' % (
+                len(cause), top, round(100 * n / sum(cause.values())), subject(top)[:52]))
+        if noclaim[s]:
+            print('cohesion:   %d operations whose cause no unit of this batch claims' % noclaim[s])
+        rows = sorted(carry.items(), key=lambda kv: -len(kv[1]))
+        for (f, t), rs in rows:
+            key = 'cohesion:%s:%s' % (s, f)
+            why = ack(cfg, used, key)
+            nc += 1
+            nops += len(rs)
+            if why:
+                nacc += 1
+            else:
+                bad += 1
+            print('cohesion:   CARRY %s  %d ops -> %s  raw %s%s' % (
+                f, len(rs), t, ','.join(sorted({w for r in rs for w in r['raws']})[:2]),
+                '  accepted: ' + why if why else ''))
+        for (f, t), rs in sorted(cand.items(), key=lambda kv: -len(kv[1]))[:40]:
+            ncand += 1
+            print('cohesion:   CAND  %s  %d ops -> %s' % (f, len(rs), t))
+        for (f, t), rs in sorted(stay.items(), key=lambda kv: -len(kv[1]))[:40]:
+            nstay += 1
+            print('cohesion:   STAY  %s  %d ops  cause also claimed by %s' % (f, len(rs), t))
+    print('cohesion: %d groups of operations that belong to another unit (%d operations, %d accepted); '
+          '%d ambiguous targets, %d stays' % (nc, nops, nacc, ncand, nstay))
+    if bad:
+        print('cohesion: give each one to the unit named, with "overrides" in split.json, or list the cause '
+              'commit in this unit\'s topic, or accept it in audit.accept with the reason')
+    return bad
+
+
+def check_fragments(A, X, cfg, used):
+    """per file, each unit's share of its changed lines; a unit with no file of its own is a
+    fragment of another unit: neither it nor the unit holding the rest of the file reviews on
+    its own. A unit that claims no upstream commit is an independent Greengage fix and is
+    expected to be small, so it is exempt."""
+    tot, per, fu = Counter(), Counter(), defaultdict(set)
+    for r in A['ops']:
+        n = (r['i2'] - r['i1']) + (r['j2'] - r['j1'])      # the lines `git diff` prints for it
+        tot[r['f']] += n
+        per[(r['f'], r['new'])] += n
+        fu[r['f']].add(r['new'])
+    best, bad, nshare, nmixed, nacc, skipped = {}, 0, 0, 0, 0, []
+    for (f, s), n in per.items():
+        share = n / tot[f] if tot[f] else 1.0
+        if share > best.get(s, (-1, ''))[0]:
+            best[s] = (share, f)
+    for s in ordered_units(A):
+        rows = sorted(((per[(f, s)] / tot[f], f) for f in fu if s in fu[f] and tot[f]), key=lambda x: x[0])
+        shown = [(sh, f) for sh, f in rows
+                 if len(fu[f]) > 1 and sh < MINORITY and per[(f, s)] >= MINLINES]
+        exempt = s == cfg['tests_unit'] or not X['claim'][s]
+        thin = best.get(s, (1.0, ''))[0] < cfg['majority']
+        frag = thin and not exempt
+        if thin and exempt:
+            skipped.append(s)
+        if not shown and not frag:
+            continue
+        print('fragments: ===== %s' % s)
+        for sh, f in shown:
+            nshare += 1
+            maj = max(((per[(f, u)] / tot[f], u) for u in fu[f]))
+            print('fragments:   SHARE %3d%%  %s  %d/%d lines  majority %s %d%%' % (
+                round(100 * sh), f, per[(f, s)], tot[f], maj[1], round(100 * maj[0])))
+        if frag:
+            why = ack(cfg, used, 'fragments:%s' % s)
+            if why:
+                nacc += 1
+            else:
+                bad += 1
+            print('fragments:   FRAGMENT no file of its own (best %d%% of %s); fold it into the unit that '
+                  'owns the rest, or take the whole of one file%s' % (
+                      round(100 * best[s][0]), best[s][1], '  accepted: ' + why if why else ''))
+    for f in sorted(fu):
+        if len(fu[f]) > 1 and tot[f] and max(per[(f, u)] / tot[f] for u in fu[f]) < cfg['majority']:
+            nmixed += 1
+            print('fragments: MIXED %s  %d lines  %s' % (f, tot[f], ' '.join(
+                '%s %d%%' % (u, round(100 * per[(f, u)] / tot[f]))
+                for _, u in sorted(((-per[(f, u)], u) for u in fu[f])))))
+    print('fragments: %d units with no file of their own (%d accepted), %d files with no majority unit, '
+          '%d minority contributions; %d exempt (independent fixes, answer files): %s' % (
+              bad, nacc, nmixed, nshare, len(skipped), ' '.join(skipped) or 'none'))
+    return bad
+
+
+def check_deps(A, X, cfg, used):
+    """semantic dependencies that `indep` cannot see: a unit's branch merges cleanly and
+    reproduces RAW, and its answer file is still only correct once another unit's code is in
+    the tree. The expectation side declares it with a "Depends-on: <slug>" trailer.
+
+    TESTS: a unit with no code operation at all. INPUT: an answer-file operation whose test
+    input another unit changes. SPLIT: an answer file whose operations span units (advisory;
+    `fragments` reports the same files from the other side)."""
+    byu, byf, inp = defaultdict(list), defaultdict(list), defaultdict(set)
+    for r in A['ops']:
+        byu[r['new']].append(r)
+        byf[r['f']].append(r)
+        inp[r['f']].add(r['new'])
+    edges, advisory = defaultdict(dict), []
+    for s in ordered_units(A):
+        files = {r['f'] for r in byu[s]}
+        if s != cfg['tests_unit'] and all(is_test_file(f) for f in files):
+            edges[s].setdefault('*', 'TESTS %d files, no code operation: name the unit whose code they test'
+                               % len(files))
+        for f in sorted(files):
+            for t in test_inputs(f):
+                for u in sorted(inp.get(t, ())):
+                    if u != s:
+                        edges[s][u] = 'INPUT %s changed by %s' % (t, u)
+    for f in sorted(byf):
+        us = inp[f]
+        if len(us) < 2 or not (is_answer(f) or f.endswith('.out') or (f.endswith('.pl') and '/t/' in f)):
+            continue
+        n = Counter()
+        for r in byf[f]:
+            n[r['new']] += (r['i2'] - r['i1']) + (r['j2'] - r['j1'])
+        maj = n.most_common(1)[0][0]
+        for u in sorted(us - {maj}):
+            advisory.append('deps:   SPLIT %s shared by %s and %s' % (f, u, maj))
+    nbad, nacc, ndecl, nomsg = 0, 0, 0, set()
+    for s in ordered_units(A):
+        if not edges[s]:
+            continue
+        have = declared(s)
+        if have is None:
+            nomsg.add(s)
+        for x in have or ():
+            if x not in A['order']:
+                raise Refuse('msg/%s.txt: "Depends-on: %s" names no unit of this batch' % (s, x))
+        print('deps: ===== %s%s' % (s, '  (no msg/%s.txt yet)' % s if have is None else ''))
+        for u, what in sorted(edges[s].items()):
+            if have and (u in have or (u == '*' and have)):
+                ndecl += 1
+                print('deps:   %s  declared' % what)
+                continue
+            why = ack(cfg, used, 'deps:%s:%s' % (s, u)) if have is not None else None
+            if why:
+                nacc += 1
+            elif have is not None:
+                nbad += 1
+            print('deps:   %s%s' % (what, '  accepted: ' + why if why else ''))
+        for x in sorted(set(have or ()) - set(edges[s])) if '*' not in edges[s] else ():
+            print('deps:   declared Depends-on: %s, which this check does not see (fine)' % x)
+    for ln in advisory[:40]:
+        print(ln)
+    print('deps: %d undeclared dependencies (%d declared, %d accepted), %d advisory splits; '
+          '%d units have no description yet' % (nbad, ndecl, nacc, len(advisory), len(nomsg)))
+    if nbad:
+        print('deps: add "Depends-on: <slug>" to msg/<slug>.txt, give the file one owner, or accept it')
+    return nbad
+
+
 def check_audit(A, X, cfg):
     """placements not backed by evidence: NONE (no cause), MULTI (cause claimed by several
     units), RAWX (bring-up commit whose Upstream: trailer names none of the unit's commits),
@@ -874,7 +1139,7 @@ def cmd_check(a):
     if only - set(CHECKS):
         raise Refuse('--only takes %s' % ','.join(CHECKS))
     FS = Files(A, cfg)
-    failed = 0
+    failed, used = 0, set()
     if 'indep' in only:
         failed += check_indep(A, FS)
     if only & {'complete', 'removed'}:
@@ -886,8 +1151,19 @@ def cmd_check(a):
             check_removed(A, X, rem, gone)
     if 'crossdeps' in only:
         check_crossdeps(A)
+    if 'cohesion' in only:
+        failed += check_cohesion(A, X, cfg, F, used)
+    if 'fragments' in only:
+        failed += check_fragments(A, X, cfg, used)
+    if 'deps' in only:
+        failed += check_deps(A, X, cfg, used)
     if 'audit' in only:
         check_audit(A, X, cfg)
+    stale = sorted(k for k in cfg['accept'] if k not in used and k.split(':', 1)[0] in only)
+    if stale:
+        print('accept: %d entries of split.json audit.accept match no finding (resolved, or a unit or path '
+              'renamed?): %s' % (len(stale), ', '.join(stale)))
+        failed += len(stale)
     return 1 if failed else 0
 
 
@@ -908,10 +1184,13 @@ def numbers_for(order, save=False):
 
 
 def cmd_bundle(a):
+    F, dirty, raw, mbase, cut = facts()
     cfg = config()
+    X = units(F, cfg)
     A = load('assignment.json')
     FS = Files(A, cfg)
     order = ordered_units(A)
+    upos = {c: i for i, c in enumerate(F['subjects'])}
     nums, _ = numbers_for(order)
     for s in order:
         d = bpath(os.path.join('units', '%02d-%s' % (nums[s], s)))
@@ -925,16 +1204,37 @@ def cmd_bundle(a):
                 o.write('%s:%d from=%s how=%s causes=%s raw=%s\n' % (r['f'], r['i1'] + 1, r['old'], r['how'],
                                                                    ','.join(r['causes']), ','.join(r['raws'])))
         cause = Counter(c for r in ops for c in r['causes'])
+        files = defaultdict(set)
+        for r in ops:
+            for c in r['causes']:
+                files[c].add(r['f'])
+        elsewhere = Counter(c for r in A['ops'] if r['new'] != s for c in r['causes'] if c in X['claim'][s])
         raws = Counter(c for r in ops for c in r['raws'] if not c.startswith('<'))
+        idle = sorted(X['claim'][s] - set(cause), key=lambda c: upos.get(c, 0))
         with open(os.path.join(d, 'upstream.txt'), 'w') as o:
-            o.write('# upstream commits behind the operations of this unit (operation count)\n')
+            o.write('# upstream commits that caused operations in this unit: hash, operations, files\n'
+                    '# the "Upstream:" trailer of msg/%s.txt lists these and nothing else\n' % s)
             for c, n in cause.most_common():
-                o.write('%s %4d %s\n' % (c, n, subject(c)))
+                o.write('%s %4d %3d  %s\n' % (c, n, len(files[c]), subject(c)))
+            if not cause:
+                o.write('# none: no upstream commit caused an operation here. This unit is an independent\n'
+                        '# Greengage fix; its description comes from the bring-up messages in raw.txt.\n')
+            o.write('\n# claimed by this unit but caused no operation here - do not list them\n')
+            for c in idle:
+                o.write('%s %4d %3d  [%s] %s\n' % (c, 0, 0,
+                                                   'listed by this topic' if c in X['own'].get(s, ())
+                                                   else 'touches this unit\'s files', subject(c)))
+            if elsewhere:
+                o.write('\n# claimed by this unit but their operations went to another unit:\n'
+                        '# `check --only cohesion` says which, and whether that is right\n')
+                for c, n in elsewhere.most_common():
+                    o.write('%s %4d      %s\n' % (c, n, subject(c)))
+            o.write('\nUpstream: %s\n' % ' '.join(c for c, _ in cause.most_common()))
         with open(os.path.join(d, 'raw.txt'), 'w') as o:
             for c, n in raws.most_common():
                 o.write('===== raw %s (%d operations in this unit)\n%s\n' % (c, n, git('log', '-1', '--format=%B', c)))
-        print('%s: %d operations, %d upstream causes, %d bring-up commits' % (
-            os.path.basename(d), len(ops), len(cause), len(raws)))
+        print('%s: %d operations, %d upstream causes, %d claimed without operations, %d bring-up commits' % (
+            os.path.basename(d), len(ops), len(cause), len(idle), len(raws)))
     return 0
 
 
@@ -1022,7 +1322,7 @@ def main(argv=None):
     sp.add_parser('causes', help='cut the DIRTY -> RAW change into operations and find their causes')
     sp.add_parser('assign', help='give every operation a unit')
     p = sp.add_parser('review', help='print moved operations with content and causes')
-    p.add_argument('--how', help='only these placements: region,raw,tokens2,testL,group,mirror,override,none')
+    p.add_argument('--how', help='only these placements: %s' % ','.join(HOWS))
     p.add_argument('--path', help='only files whose path contains this')
     p.add_argument('--unit', help='only operations given to this unit')
     p.add_argument('--all', action='store_true', help='also operations that stay in their per-file unit')

@@ -66,8 +66,9 @@ review. b1's first PRs had the total and had to be closed and reopened when unit
 ## Review: read the unit by its description
 
 The description is the reviewer's map: what upstream changed, what Greengage did and why,
-**Review focus**, the upstream commits, and the bring-up commits (`Raw-commit:`) that hold the
-reasoning. Read the Review focus files first.
+**Review focus**, the upstream commits, `Depends-on:` (the units whose code these hunks need to
+be correct), and the bring-up commits (`Raw-commit:`) that hold the reasoning. Read the Review
+focus files first, and a `Depends-on:` unit's diff alongside this one.
 
 | Look for | Why |
 |---|---|
@@ -77,6 +78,8 @@ reasoning. Read the Review focus files first.
 | Code moved against both parents | Minimality is judged against Greengage before the merge and upstream, not against the markers; a needless move costs a conflict in every later batch |
 | An answer-file hunk where a result became an `ERROR` | Never accept a regenerated failure ([greengage-answer-files](../greengage-answer-files/SKILL.md)) |
 | A change that belongs to another upstream commit | It belongs in that unit; say so on the PR rather than accepting it here |
+| A file the unit changes only a little of | The rest is another unit's: say which, rather than reviewing a tail. If no file is mostly this unit's, the unit is a fragment and should be folded |
+| An answer file whose hunks only make sense with another unit's fix | It needs `Depends-on:`; without it the next reader has to rediscover the pairing |
 
 For the MPP checklist — dispatch and serialization, motion and locus, distributed
 transactions, AO auxiliary relations — delegate to the `greengage-mpp-reviewer` subagent with
@@ -110,6 +113,17 @@ When a unit turns out to hold unrelated upstream changes, split it in the batch 
 whose PR is already open"): the first part keeps the number, branch and PR; the other parts get
 new numbers and new PRs; the review fixes already on the branch go to the parts whose files they
 touch. b1 split seven units into three parts each (UoC 29–42).
+
+## Folding a unit into another
+
+The opposite case: the unit is a fragment, and neither it nor the unit holding the rest of its
+files makes sense alone (b3 #783: "changes were mixed between units, and each unit didn't make
+sense on its own"). Fold it — move the operations in the batch directory, rebuild only the
+receiving units, and close this PR with one comment naming where each part went (b3 #777 → #751
+and #781, #763 → #741, #746 → #765). The number stays dead; numbers are never reused. Fold before
+the test branch has merged the unit: afterwards its commits are in the test branch and the fold
+needs a hand merge there too. `uoc_split.py check --only fragments,deps` names the candidates
+before the PRs are opened, which is where this decision belongs.
 
 ## Holding a unit out of the batch
 
